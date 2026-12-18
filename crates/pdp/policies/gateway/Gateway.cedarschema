@@ -1,0 +1,64 @@
+// The request-level namespace of olai-pdp's ext_authz route
+// (`envoy.service.auth.v3.Authorization`), for an Envoy gateway that asks
+// about every request it proxies. Copy it into a `PDP_POLICY_DIRS` directory
+// (the image has it at /usr/share/pdp/gateway), and name the namespace in the
+// caller: `PDP_CALLERS=GATEWAY=Gateway`.
+//
+// Each check is one HTTP request:
+//
+// - The action is the method, upper-case (`Gateway::Action::"GET"`). A method
+//   not declared here is a deny.
+// - The resource is `Gateway::Request::"<host><path>"` (the path without its
+//   query), and its parent is `Gateway::Host::"<host>"`. Grants are keyed by
+//   these ids in `authz.grants`: a grant on the host holds on every path.
+//
+// The route sets `host` (and on the request `path`). The entity loader sets,
+// for the calling principal:
+//
+// - `privileges`: what is granted on that entity itself, to the principal or
+//   a group it is in;
+// - `inherited_privileges`: the union over the request and its host.
+namespace Gateway {
+  entity Host = {
+    privileges: Set<String>,
+    inherited_privileges: Set<String>,
+    host?: String,
+  };
+
+  entity Request in [Host] = {
+    privileges: Set<String>,
+    inherited_privileges: Set<String>,
+    host?: String,
+    path?: String,
+  };
+
+  // The request context. The route keeps only the attributes declared here,
+  // so this record is the allowlist: add a header the gateway sets (and
+  // strips on ingress) to `headers`, e.g. `"x-tenant"?: String`. Never declare
+  // `authorization` or `cookie`.
+  //
+  // `groups` is what the gateway asserts (Authelia's `remote-groups`), not the
+  // principal's memberships (those are its `Lakehouse::Group` parents).
+  // `principal_email` is the asserted email (`remote-email`, or a verified
+  // JWT's `email`).
+  type Context = {
+    method: String,
+    host: String,
+    path: String,
+    scheme?: String,
+    source_ip?: ipaddr,
+    principal_email?: String,
+    groups?: Set<String>,
+    headers?: {
+      "x-tenant"?: String,
+      "x-forwarded-proto"?: String,
+    },
+  };
+
+  action "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"
+    appliesTo {
+      principal: [Lakehouse::User, Lakehouse::ServiceAccount],
+      resource: [Request],
+      context: Context,
+    };
+}

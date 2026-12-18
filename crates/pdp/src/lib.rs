@@ -14,6 +14,13 @@
 //! caller ([`Config::trusted_caller`], [`embed::Service::trusted_router`]),
 //! where the network is what authenticates it.
 //!
+//! An Envoy gateway calls Envoy's ext_authz (`envoy.service.auth.v3.Authorization`,
+//! gRPC, feature `ext-authz`) about every request it proxies, with its bearer
+//! secret in the gRPC metadata (`embed::Service::ext_authz`,
+//! [`Config::ext_authz_port`]). The principal is the identity the gateway
+//! asserts (Authelia's `remote-user`, or a verified Neon Auth JWT), decided in
+//! the caller's namespace (see `policies/gateway`).
+//!
 //! Decisions are [`olai_auth::CedarAuthorizer`]'s, over the built-in
 //! `Lakehouse` schema and baseline ([`policy::BUILTIN`]) plus the schema
 //! fragments and policies of the configured directories, validated in strict
@@ -36,14 +43,19 @@
 
 mod config;
 pub mod embed;
+#[cfg(feature = "ext-authz")]
+mod ext_authz;
 mod http;
 pub mod loader;
 mod opa;
 pub mod policy;
 
 pub use config::{
-    Caller, Config, DEFAULT_ENTITY_TTL, DEFAULT_PORT, DEFAULT_TOKEN_PREFIX, UnresolvedPrincipals,
+    Caller, Config, DEFAULT_ENTITY_TTL, DEFAULT_PORT, DEFAULT_TOKEN_PREFIX, EXT_AUTHZ_PORT,
+    ExtAuthzJwt, UnresolvedPrincipals,
 };
+#[cfg(feature = "ext-authz")]
+pub use ext_authz::ExtAuthz;
 pub use opa::OpaPrincipal;
 pub use policy::ActionRef;
 
@@ -62,6 +74,8 @@ pub enum Error {
     Database(String),
 }
 
+#[cfg(all(test, feature = "ext-authz"))]
+mod ext_authz_tests;
 #[cfg(test)]
 mod opa_tests;
 #[cfg(test)]

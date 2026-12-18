@@ -18,6 +18,23 @@ pub const DEFAULT_ENTITY_TTL: Duration = Duration::from_secs(2);
 /// The port `pdp serve` listens on.
 pub const DEFAULT_PORT: u16 = 8080;
 
+/// The port conventionally given to the ext_authz listener
+/// ([`Config::ext_authz_port`]), as OPA's Envoy plugin uses. The listener is
+/// off unless a port is set.
+pub const EXT_AUTHZ_PORT: u16 = 9191;
+
+/// How the ext_authz route verifies a JWT the gateway forwards in the checked
+/// request's `Authorization` header (Neon Auth). Unset, a JWT is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtAuthzJwt {
+    /// The `iss` a token must carry, e.g. `https://…/neondb/auth`.
+    pub issuer: String,
+    /// Where the issuer's JWKS document is.
+    pub jwks_url: String,
+    /// The `aud` values accepted (at least one).
+    pub audiences: Vec<String>,
+}
+
 /// What the OPA route (and the ext_authz route) do with a principal the
 /// resolver doesn't find.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,6 +128,14 @@ pub struct Config {
     pub neon_auth: bool,
     /// What the OPA route does with a principal the resolver doesn't find.
     pub unresolved_principals: UnresolvedPrincipals,
+    /// The address `pdp serve` binds the ext_authz listener on.
+    pub ext_authz_host: IpAddr,
+    /// The port of `pdp serve`'s ext_authz listener (Envoy's
+    /// `envoy.service.auth.v3.Authorization`, gRPC). Off when unset. Needs the
+    /// `ext-authz` feature.
+    pub ext_authz_port: Option<u16>,
+    /// How the ext_authz route verifies a forwarded JWT, if it does.
+    pub ext_authz_jwt: Option<ExtAuthzJwt>,
     /// The address `pdp serve` binds.
     pub host: IpAddr,
     /// The port `pdp serve` listens on.
@@ -131,6 +156,9 @@ impl Default for Config {
             entity_ttl: DEFAULT_ENTITY_TTL,
             neon_auth: false,
             unresolved_principals: UnresolvedPrincipals::Deny,
+            ext_authz_host: IpAddr::from([0, 0, 0, 0]),
+            ext_authz_port: None,
+            ext_authz_jwt: None,
             host: IpAddr::from([0, 0, 0, 0]),
             port: DEFAULT_PORT,
         }
@@ -153,6 +181,9 @@ impl Config {
     /// | `AUTHZ_ENTITY_TTL_MS` | [`entity_ttl`](Self::entity_ttl) | `2000` |
     /// | `PDP_NEON_AUTH` | [`neon_auth`](Self::neon_auth) | `false` |
     /// | `PDP_UNRESOLVED_PRINCIPALS` (`deny`, `user`) | [`unresolved_principals`](Self::unresolved_principals) | `deny` |
+    /// | `PDP_EXT_AUTHZ_HOST` | [`ext_authz_host`](Self::ext_authz_host) | `0.0.0.0` |
+    /// | `PDP_EXT_AUTHZ_PORT` | [`ext_authz_port`](Self::ext_authz_port) | none (off) |
+    /// | `PDP_EXT_AUTHZ_JWT_ISSUER`, `PDP_EXT_AUTHZ_JWKS_URL`, `PDP_EXT_AUTHZ_JWT_AUDIENCE` (`,`-separated) | [`ext_authz_jwt`](Self::ext_authz_jwt) | none |
     /// | `PDP_HOST` | [`host`](Self::host) | `0.0.0.0` |
     /// | `PDP_PORT` | [`port`](Self::port) | `8080` |
     ///
@@ -208,6 +239,44 @@ impl Config {
         if let Some(value) = get("PDP_UNRESOLVED_PRINCIPALS") {
             config.unresolved_principals = value.parse()?;
         }
+        if let Some(host) = get("PDP_EXT_AUTHZ_HOST") {
+            config.ext_authz_host = host
+                .parse()
+                .map_err(|e| Error::Config(format!("invalid PDP_EXT_AUTHZ_HOST {host:?}: {e}")))?;
+        }
+        if let Some(port) = get("PDP_EXT_AUTHZ_PORT") {
+            config.ext_authz_port =
+                Some(port.parse().map_err(|e| {
+                    Error::Config(format!("invalid PDP_EXT_AUTHZ_PORT {port:?}: {e}"))
+                })?);
+        }
+        let issuer = get("PDP_EXT_AUTHZ_JWT_ISSUER");
+        let jwks_url = get("PDP_EXT_AUTHZ_JWKS_URL");
+        let audiences: Vec<String> = get("PDP_EXT_AUTHZ_JWT_AUDIENCE")
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        config.ext_authz_jwt = match (issuer, jwks_url) {
+            (Some(issuer), Some(jwks_url)) => Some(ExtAuthzJwt {
+                issuer,
+                jwks_url,
+                audiences,
+            }),
+            (None, None) if audiences.is_empty() => None,
+            _ => {
+                return Err(Error::Config(
+                    "PDP_EXT_AUTHZ_JWT_ISSUER, PDP_EXT_AUTHZ_JWKS_URL and \
+                     PDP_EXT_AUTHZ_JWT_AUDIENCE go together"
+                        .into(),
+                ));
+            }
+        };
         if let Some(host) = get("PDP_HOST") {
             config.host = host
                 .parse()
@@ -223,9 +292,25 @@ impl Config {
     }
 
     /// Fails when the [`trusted_caller`](Self::trusted_caller) isn't one of
-    /// the [`callers`](Self::callers), or a trusted port is set without one or
-    /// is the main port.
+    /// the [`callers`](Self::callers), a trusted port is set without one, two
+    /// listeners share a port, or a JWT verification has no audience.
     pub fn check(&self) -> Result<(), Error> {
+        if let Some(port) = self.ext_authz_port
+            && (port == self.port || Some(port) == self.trusted_port)
+        {
+            return Err(Error::Config(format!(
+                "PDP_EXT_AUTHZ_PORT {port} is taken by another listener: ext_authz needs its own"
+            )));
+        }
+        if let Some(jwt) = &self.ext_authz_jwt
+            && jwt.audiences.is_empty()
+        {
+            return Err(Error::Config(
+                "PDP_EXT_AUTHZ_JWT_AUDIENCE is required with PDP_EXT_AUTHZ_JWT_ISSUER: \
+                 a verifier without an audience accepts no token"
+                    .into(),
+            ));
+        }
         if let Some(name) = &self.trusted_caller
             && !self.callers.iter().any(|c| &c.name == name)
         {
@@ -303,6 +388,9 @@ mod tests {
         assert_eq!(config.port, 8080);
         assert_eq!(config.trusted_caller, None);
         assert_eq!(config.trusted_host, IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(config.ext_authz_host, IpAddr::from([0, 0, 0, 0]));
+        assert_eq!(config.ext_authz_port, None);
+        assert_eq!(config.ext_authz_jwt, None);
     }
 
     #[test]
@@ -323,6 +411,11 @@ mod tests {
             ("AUTHZ_ENTITY_TTL_MS", "0"),
             ("PDP_NEON_AUTH", "yes"),
             ("PDP_UNRESOLVED_PRINCIPALS", "User"),
+            ("PDP_EXT_AUTHZ_HOST", "10.0.0.3"),
+            ("PDP_EXT_AUTHZ_PORT", "9191"),
+            ("PDP_EXT_AUTHZ_JWT_ISSUER", "https://auth.example.com"),
+            ("PDP_EXT_AUTHZ_JWKS_URL", "https://auth.example.com/jwks"),
+            ("PDP_EXT_AUTHZ_JWT_AUDIENCE", "a, b"),
             ("PDP_HOST", "127.0.0.1"),
             ("PDP_PORT", "9000"),
         ])
@@ -349,6 +442,16 @@ mod tests {
         assert_eq!(config.unresolved_principals, UnresolvedPrincipals::User);
         assert_eq!(config.host, IpAddr::from([127, 0, 0, 1]));
         assert_eq!(config.port, 9000);
+        assert_eq!(config.ext_authz_host, IpAddr::from([10, 0, 0, 3]));
+        assert_eq!(config.ext_authz_port, Some(EXT_AUTHZ_PORT));
+        assert_eq!(
+            config.ext_authz_jwt,
+            Some(ExtAuthzJwt {
+                issuer: "https://auth.example.com".into(),
+                jwks_url: "https://auth.example.com/jwks".into(),
+                audiences: vec!["a".into(), "b".into()],
+            })
+        );
     }
 
     #[test]
@@ -370,6 +473,11 @@ mod tests {
             [("PDP_PORT", "http")],
             [("PDP_TRUSTED_CALLER", "NOBODY")],
             [("PDP_TRUSTED_PORT", "8181")],
+            [("PDP_EXT_AUTHZ_PORT", "grpc")],
+            [("PDP_EXT_AUTHZ_PORT", "8080")],
+            [("PDP_EXT_AUTHZ_JWT_ISSUER", "https://auth.example.com")],
+            [("PDP_EXT_AUTHZ_JWKS_URL", "https://auth.example.com/jwks")],
+            [("PDP_EXT_AUTHZ_JWT_AUDIENCE", "a")],
         ] {
             assert!(config(&vars).is_err(), "{vars:?}");
         }
@@ -379,5 +487,17 @@ mod tests {
             ("PDP_TRUSTED_PORT", "8080"),
         ]);
         assert!(same_port.is_err());
+        let no_audience = config(&[
+            ("PDP_EXT_AUTHZ_JWT_ISSUER", "https://auth.example.com"),
+            ("PDP_EXT_AUTHZ_JWKS_URL", "https://auth.example.com/jwks"),
+        ]);
+        assert!(no_audience.is_err());
+        let trusted_clash = config(&[
+            ("PDP_CALLERS", "UC=UnityCatalogOpa"),
+            ("PDP_TRUSTED_CALLER", "UC"),
+            ("PDP_TRUSTED_PORT", "8181"),
+            ("PDP_EXT_AUTHZ_PORT", "8181"),
+        ]);
+        assert!(trusted_clash.is_err());
     }
 }

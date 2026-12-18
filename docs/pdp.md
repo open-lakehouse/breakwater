@@ -17,7 +17,7 @@ The binary (`cargo run -p olai-pdp --features bin -- <command>`) and the image
 
 | Command | |
 |---|---|
-| `pdp serve` | Serve on `PDP_HOST:PDP_PORT` (default `0.0.0.0:8080`). It never migrates. |
+| `pdp serve` | Serve on `PDP_HOST:PDP_PORT` (default `0.0.0.0:8080`), plus the trusted and ext_authz listeners when configured. It never migrates. |
 | `pdp migrate` | Apply olai-auth's `authz` migrations. Use a direct connection, because the migrator holds an advisory lock. |
 | `pdp check` | Validate the policies without a database, and print the schema's actions. |
 | `pdp healthcheck` | Exit 0 if the local server answers `GET /health` (the image's `HEALTHCHECK`). |
@@ -50,6 +50,8 @@ can also build a `Config` itself. An empty variable counts as unset.
 | `AUTHZ_ENTITY_TTL_MS` | `2000` | How long groups and grants are reused (`0`: never) |
 | `PDP_NEON_AUTH` | `false` | Load users from Neon Auth's `neon_auth."user"` |
 | `PDP_UNRESOLVED_PRINCIPALS` | `deny` | `user`: decide for an OPA principal no user source knows as a bare `Lakehouse::User` (see [Unresolved principals](#unresolved-principals)) |
+| `PDP_EXT_AUTHZ_HOST`, `PDP_EXT_AUTHZ_PORT` | `0.0.0.0`, none | The ext_authz (gRPC) listener's address. Off unless the port is set (9191 by convention). See [The ext_authz route](#the-ext_authz-route) |
+| `PDP_EXT_AUTHZ_JWT_ISSUER`, `PDP_EXT_AUTHZ_JWKS_URL`, `PDP_EXT_AUTHZ_JWT_AUDIENCE` | none | Verify a JWT forwarded to ext_authz: its `iss`, the issuer's JWKS, and the accepted `aud`s (`,`-separated). All three or none |
 | `PDP_HOST`, `PDP_PORT` | `0.0.0.0`, `8080` | `pdp serve`'s address |
 | `RUST_LOG` | `olai_pdp=info,olai_auth=info` | Decisions are logged at target `olai_pdp::decision` |
 
@@ -259,12 +261,151 @@ every table in that catalog (`inherited_privileges`). The reference policies:
 
 UC Java keeps writing grants to its own store. The PDP never sees those grants.
 
+## The ext_authz route
+
+An Envoy gateway can ask the PDP about every request it proxies, the way it asks
+OPA through OPA's Envoy plugin. With `PDP_EXT_AUTHZ_PORT`, `pdp serve` serves
+Envoy's external authorization, `envoy.service.auth.v3.Authorization/Check`,
+over gRPC (HTTP/2), on its own listener. The route is behind the crate's
+`ext-authz` feature, which the binary and the image include. A host that embeds
+the PDP gets the tonic service from `Service::ext_authz()`.
+
+```yaml
+# Envoy: the filter, after sign-in (Authelia's forward auth, or jwt_authn)
+- name: envoy.filters.http.ext_authz
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    transport_api_version: V3
+    failure_mode_allow: false            # an unreachable PDP is a deny
+    grpc_service:
+      envoy_grpc: { cluster_name: pdp }
+      timeout: 0.5s
+      initial_metadata:
+        - key: authorization
+          value: "Bearer <the value of AUTHZ_TOKEN_GATEWAY>"
+# and the cluster, over HTTP/2
+- name: pdp
+  type: STRICT_DNS
+  typed_extension_protocol_options:
+    envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+      "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+      explicit_http_config: { http2_protocol_options: {} }
+  load_assignment:
+    cluster_name: pdp
+    endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: pdp, port_value: 9191 } } } }] }]
+```
+
+```bash
+PDP_CALLERS=GATEWAY=Gateway
+AUTHZ_TOKEN_GATEWAY=…                     # the secret Envoy sends
+PDP_EXT_AUTHZ_PORT=9191
+PDP_POLICY_DIRS=/usr/share/pdp/gateway    # plus the deployment's policies
+```
+
+The body isn't needed (`with_request_body` stays off). Routes that need no
+decision, such as sign-in pages and health checks, should turn the filter off
+per route (`ExtAuthzPerRoute` `disabled: true`), because a request with no
+identity is a deny.
+
+### Answers
+
+An allow is `OK`, with nothing added to the request. A deny is
+`PERMISSION_DENIED` with a bare 403, no body and no headers, so the client
+learns nothing about the policies. So is any error: a check that doesn't map
+(no host, a method the schema doesn't declare), an identity that doesn't
+resolve or verify, or running past the PDP's 1.5 s deadline. Envoy's 0.5 s
+timeout is shorter than that deadline, and with `failure_mode_allow: false`
+Envoy denies on its own when the PDP is slow. Decisions are logged at
+`olai_pdp::decision`, as on the other routes, with `package="ext_authz"`.
+
+### Caller auth
+
+The gateway is an ordinary caller with a bearer secret, in the gRPC metadata
+instead of an HTTP header. Envoy adds it to every check with
+`grpc_service.initial_metadata`, so the stack can mint the secret and hand it to
+both sides. A missing or unknown secret is the gRPC status `UNAUTHENTICATED`,
+which Envoy turns into a deny (its `status_on_error`, 403 by default). The
+caller's namespace decides, so the gateway can't ask about UC's actions, and UC
+can't ask about the gateway's.
+
+The trusted listener model of the OPA route was the alternative, and the bearer
+was chosen over it. The trusted listener exists because UC Java can't send a
+credential, and it makes the network the only authentication. Envoy can send a
+credential. With the bearer, the ext_authz port can sit on a network that other
+services share, and the secret rotates like every other caller's. The cost is
+that the secret lives in Envoy's static config. `initial_metadata` takes no SDS
+secret, so the stack must protect that file as it protects the PDP's
+environment.
+
+### The principal
+
+The principal is the identity the gateway asserts. The PDP trusts that identity
+as far as it trusts the gateway, and resolves it as the OPA route resolves its
+input's principal: to a Neon Auth user (`PDP_NEON_AUTH`), else, with
+`PDP_UNRESOLVED_PRINCIPALS=user`, to a bare user (see
+[Unresolved principals](#unresolved-principals)). The sources, in order:
+
+1. **Authelia's headers.** `remote-user` is the `external_id`. `remote-email`
+   (the first, if it lists several) is the email, and `remote-groups`
+   (comma-separated) is `context.groups`. The gateway must strip these headers
+   on ingress and set them only after sign-in, as Authelia's Envoy integration
+   does. Otherwise a client could assert any user. When `remote-user` is set,
+   it wins over any JWT.
+2. **A forwarded Neon Auth JWT**, from the checked request's
+   `Authorization: Bearer` header, only with `PDP_EXT_AUTHZ_JWT_ISSUER`,
+   `PDP_EXT_AUTHZ_JWKS_URL` and `PDP_EXT_AUTHZ_JWT_AUDIENCE`. The PDP verifies it
+   again with olai-auth's `JwtVerifier` (EdDSA, `iss`, `aud`, `exp`), with keys
+   from the JWKS URL. `sub` is the `external_id`, and `email` is the email only
+   if `email_verified`. A token that doesn't verify is a deny. Without the
+   settings, a JWT is never decoded, so a route that skips `jwt_authn` can't
+   forge `sub`.
+3. Otherwise, a deny.
+
+Asserted groups go into `context.groups`, as on the OPA route, not into the
+principal's parents. Its `Lakehouse::Group` parents, and the grants that come
+through them, come only from `authz.memberships`. A policy that trusts the
+gateway's groups reads `context.groups.contains("admins")`.
+
+### The `Gateway` namespace
+
+`policies/gateway/` holds the reference schema and policies. The image has a
+copy, `PDP_POLICY_DIRS=/usr/share/pdp/gateway`. A check maps into its caller's
+namespace like this:
+
+- The action is the method, upper-case: `Gateway::Action::"GET"`. The reference
+  declares `GET HEAD POST PUT PATCH DELETE OPTIONS`, and any other method is a
+  deny.
+- The resource is `Gateway::Request::"<host><path>"` (the path without its
+  query), for example `uc.local/api/2.1/unity-catalog/catalogs`. Its parent is
+  `Gateway::Host::"uc.local"`. Both carry `host`, and the request carries `path`.
+- The context is `method`, `host`, `path`, `scheme`, `source_ip` (the
+  downstream peer, an `ipaddr`), `principal_email`, `groups` and `headers`,
+  projected onto the action's declared `Context`, so the schema is the
+  allowlist. The reference allows `x-tenant` and `x-forwarded-proto`. Never
+  declare `authorization` or `cookie`.
+
+Grants are keyed like the OPA route's: a privilege named after the method (or
+`ALL`) on `Gateway::Host` `uc.local` holds on every path of that host, and on
+`Gateway::Request` it holds on one path. The reference policies allow a method
+granted on the request or its host. Deployments add their own, for example a
+path prefix only an asserted group may use:
+
+```cedar
+@id("admin-api")
+forbid (principal, action, resource)
+when { resource has path && resource.path like "/admin/*" }
+unless { context has groups && context.groups.contains("admins") };
+```
+
 ## Testing
 
 `cargo nextest run -p olai-pdp` runs the HTTP surface over an in-memory loader.
 The OPA route's tests replay recorded UC Java and unitycatalog-rs inputs
 (`crates/pdp/tests/fixtures/opa`, with their provenance) over the reference
 policies.
+The ext_authz tests (`src/ext_authz_tests.rs`, with `--features ext-authz`)
+send Envoy-shaped `CheckRequest`s from a tonic client to the service on a local
+port: Authelia's headers, signed Neon Auth JWTs, and checks that don't map.
 `tests/postgres.rs` runs the loader against a real database when
 `PDP_TEST_DATABASE_URL` points at a server where it can create databases, for
 example `postgres://postgres@localhost:5432/postgres` on a local server
