@@ -25,7 +25,7 @@ const UCRS_TOKEN: &str = "uc-rs-secret";
 const NS: &str = "UnityCatalogOpa";
 
 /// Neon Auth users: `(id, email, email verified, banned)`.
-const USERS: &[(&str, &str, bool, bool)] = &[
+pub(crate) const USERS: &[(&str, &str, bool, bool)] = &[
     (
         "0f9e8d7c-0000-4000-8000-00000000a11c",
         "Alice@Example.com",
@@ -51,7 +51,7 @@ const USERS: &[(&str, &str, bool, bool)] = &[
         false,
     ),
 ];
-const ALICE: &str = USERS[0].0;
+pub(crate) const ALICE: &str = USERS[0].0;
 const CAROL: &str = USERS[2].0;
 
 /// The metastore id of the UC Java fixtures.
@@ -70,7 +70,7 @@ when {
 
 /// Resolves like `PgPrincipalResolver`: a user's id as `external_id`, else a
 /// verified email, case-insensitive.
-struct FakeResolver;
+pub(crate) struct FakeResolver;
 
 #[async_trait]
 impl PrincipalResolver for FakeResolver {
@@ -90,7 +90,7 @@ impl PrincipalResolver for FakeResolver {
 }
 
 /// Resolves nobody: no user source, as in a stack without Neon Auth.
-struct NobodyResolver;
+pub(crate) struct NobodyResolver;
 
 #[async_trait]
 impl PrincipalResolver for NobodyResolver {
@@ -110,7 +110,7 @@ impl PrincipalResolver for FailingResolver {
 }
 
 /// Bare users, as `PgEntityLoader::bare` loads them.
-struct BareUsers;
+pub(crate) struct BareUsers;
 
 #[async_trait]
 impl PrincipalAttrs for BareUsers {
@@ -120,7 +120,7 @@ impl PrincipalAttrs for BareUsers {
 }
 
 /// The users' Neon Auth attributes.
-struct FakeUsers;
+pub(crate) struct FakeUsers;
 
 #[async_trait]
 impl PrincipalAttrs for FakeUsers {
@@ -145,7 +145,12 @@ fn object(kind: &str, id: &str) -> EntityRef {
     EntityRef::new(format!("{NS}::{kind}"), id)
 }
 
-async fn grant(store: &MemoryGrantStore, subject: Subject, privilege: &str, on: EntityRef) {
+pub(crate) async fn grant(
+    store: &MemoryGrantStore,
+    subject: Subject,
+    privilege: &str,
+    on: EntityRef,
+) {
     store
         .apply(
             &on,

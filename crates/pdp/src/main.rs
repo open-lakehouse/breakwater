@@ -1,15 +1,15 @@
 //! `pdp`: the policy decision point as a standalone server.
 //!
-//! - `pdp serve`: serve the router on `PDP_HOST:PDP_PORT`, and with a
-//!   `PDP_TRUSTED_CALLER` the trusted router on `PDP_TRUSTED_HOST:PDP_TRUSTED_PORT`.
-//!   It never migrates.
+//! - `pdp serve`: serve the router on `PDP_HOST:PDP_PORT`, with a
+//!   `PDP_TRUSTED_CALLER` the trusted router on `PDP_TRUSTED_HOST:PDP_TRUSTED_PORT`,
+//!   and with a `PDP_EXT_AUTHZ_PORT` Envoy's ext_authz (gRPC) on
+//!   `PDP_EXT_AUTHZ_HOST:PDP_EXT_AUTHZ_PORT`. It never migrates.
 //! - `pdp migrate`: apply the `authz` migrations to the database.
 //! - `pdp check`: validate the policies, with no database, and list the actions.
 //! - `pdp healthcheck`: `GET /health` on the local port (the image's HEALTHCHECK).
 //!
 //! Every setting comes from the environment ([`olai_pdp::Config::from_env`]).
 
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -75,18 +75,41 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             let until = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
                 let _ = stopped.wait_for(|stop| *stop).await;
             };
-            let main = axum::serve(listener, service.router())
-                .with_graceful_shutdown(until(stopped.clone()))
-                .into_future();
-            match trusted {
-                Some((listener, addr, router)) => {
-                    tracing::info!(%addr, caller = ?config.trusted_caller, "pdp serving the trusted listener");
-                    let trusted = axum::serve(listener, router)
-                        .with_graceful_shutdown(until(stopped))
-                        .into_future();
-                    tokio::try_join!(main, trusted)?;
+            let ext_authz = match config.ext_authz_port {
+                Some(port) => {
+                    let addr = SocketAddr::new(config.ext_authz_host, port);
+                    Some((tokio::net::TcpListener::bind(addr).await?, addr))
                 }
-                None => main.await?,
+                None => None,
+            };
+            let mut servers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+            let main = axum::serve(listener, service.router())
+                .with_graceful_shutdown(until(stopped.clone()));
+            servers.spawn(async move { main.await.map_err(|e| format!("main listener: {e}")) });
+            if let Some((listener, addr, router)) = trusted {
+                tracing::info!(%addr, caller = ?config.trusted_caller, "pdp serving the trusted listener");
+                let trusted =
+                    axum::serve(listener, router).with_graceful_shutdown(until(stopped.clone()));
+                servers.spawn(async move {
+                    trusted.await.map_err(|e| format!("trusted listener: {e}"))
+                });
+            }
+            if let Some((listener, addr)) = ext_authz {
+                tracing::info!(%addr, "pdp serving ext_authz");
+                let ext_authz = tonic::transport::Server::builder()
+                    .add_service(service.ext_authz())
+                    .serve_with_incoming_shutdown(
+                        tonic::transport::server::TcpIncoming::from(listener),
+                        until(stopped.clone()),
+                    );
+                servers.spawn(async move {
+                    ext_authz
+                        .await
+                        .map_err(|e| format!("ext_authz listener: {e}"))
+                });
+            }
+            while let Some(done) = servers.join_next().await {
+                done??;
             }
         }
         Command::Migrate => {

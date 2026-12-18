@@ -2077,6 +2077,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "envoy-types"
+version = "0.7.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1fdd3fa7e8347872dd5d6e8626441589f0fd87d7fcf3003a4cca2103ecc39c0"
+dependencies = [
+ "futures-core",
+ "prost",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3495,6 +3507,7 @@ dependencies = [
  "base64 0.22.1",
  "cedar-policy",
  "ed25519-dalek",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3553,8 +3566,11 @@ name = "olai-pdp"
 version = "0.0.2"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "cedar-policy",
  "clap",
+ "ed25519-dalek",
+ "envoy-types",
  "http-body-util",
  "olai-auth",
  "serde",
@@ -3564,6 +3580,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tonic",
  "tower",
  "tracing",
  "tracing-subscriber",

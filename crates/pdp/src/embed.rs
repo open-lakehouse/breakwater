@@ -25,6 +25,8 @@ pub struct Service {
     router: Router,
     trusted_router: Option<Router>,
     actions: Arc<Vec<ActionRef>>,
+    #[cfg(feature = "ext-authz")]
+    ext_authz: crate::ext_authz::ExtAuthz,
 }
 
 impl Service {
@@ -42,6 +44,24 @@ impl Service {
     /// caller can reach it, never next to [`router`](Self::router).
     pub fn trusted_router(&self) -> Option<Router> {
         self.trusted_router.clone()
+    }
+
+    /// Envoy's ext_authz service (`envoy.service.auth.v3.Authorization`,
+    /// gRPC), the caller identified by the bearer secret in the gRPC metadata.
+    /// Serve it with tonic on a listener of its own (`pdp serve` uses
+    /// [`Config::ext_authz_port`]).
+    #[cfg(feature = "ext-authz")]
+    pub fn ext_authz(
+        &self,
+    ) -> envoy_types::ext_authz::v3::pb::AuthorizationServer<crate::ext_authz::ExtAuthz> {
+        self.ext_authz.server()
+    }
+
+    /// Verify the JWTs the gateway forwards to the ext_authz service with `jwt`.
+    #[cfg(feature = "ext-authz")]
+    pub(crate) fn with_jwt(mut self, jwt: olai_auth::JwtVerifier) -> Self {
+        self.ext_authz = self.ext_authz.with_jwt(jwt);
+        self
     }
 
     /// The actions of the composed schema, sorted.
@@ -92,7 +112,19 @@ pub async fn start_with_secrets(
         }
         UnresolvedPrincipals::Deny => None,
     };
-    service(&set, loader, unresolved, resolver, callers, actions)
+    let service = service(&set, loader, unresolved, resolver, callers, actions)?;
+    #[cfg(feature = "ext-authz")]
+    let service = match &config.ext_authz_jwt {
+        Some(jwt) => service.with_jwt(crate::ext_authz::verifier(jwt)),
+        None => service,
+    };
+    #[cfg(not(feature = "ext-authz"))]
+    if config.ext_authz_port.is_some() || config.ext_authz_jwt.is_some() {
+        return Err(Error::Config(
+            "PDP_EXT_AUTHZ_* needs olai-pdp's `ext-authz` feature".into(),
+        ));
+    }
+    Ok(service)
 }
 
 /// Validate the policies without a database: the actions of the schema, or why
@@ -135,8 +167,10 @@ pub(crate) fn service(
     });
     Ok(Service {
         router: crate::http::router(state.clone()),
-        trusted_router: crate::http::trusted_router(state),
+        trusted_router: crate::http::trusted_router(state.clone()),
         actions: Arc::new(actions),
+        #[cfg(feature = "ext-authz")]
+        ext_authz: crate::ext_authz::ExtAuthz::new(state),
     })
 }
 

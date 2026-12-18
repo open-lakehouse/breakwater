@@ -22,6 +22,7 @@ default = []
 # The standalone server (`pdp serve|migrate|check|healthcheck`). Hosts that
 # embed the router (`embed::start`) leave it off and link no CLI or runtime.
 bin = [
+  "ext-authz",
   "dep:clap",
   "dep:tracing-subscriber",
   "axum/http1",
@@ -32,6 +33,12 @@ bin = [
   "tokio/signal",
   "tokio/io-util",
 ]
+# Envoy's ext_authz (`envoy.service.auth.v3.Authorization`, gRPC), for a
+# gateway that asks the PDP about every request. `Service::ext_authz` hands a
+# host the tonic service; `pdp serve` serves it on `PDP_EXT_AUTHZ_PORT`. The
+# forwarded JWT is verified against a JWKS fetched over HTTPS (olai-auth's
+# `http`).
+ext-authz = ["dep:envoy-types", "dep:tonic", "olai-auth/http", "tokio/net"]
 
 [dependencies]
 # The wire types the services' `HttpAuthorizer` speaks, the Cedar engine
@@ -58,10 +65,17 @@ tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 uuid = "1"
 
+# Envoy's ext_authz protos, generated and bundled (no protoc), on tonic 0.14.
+envoy-types = { version = "0.7.7", optional = true }
+tonic = { workspace = true, optional = true }
+
 clap = { version = "4", features = ["derive", "env"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 [dev-dependencies]
+# Signs the ext_authz tests' Neon Auth JWTs (olai-auth verifies EdDSA).
+base64 = "0.22"
+ed25519-dalek = "2.1"
 http-body-util = "0.1"
 tokio = { workspace = true, features = ["full"] }
 tower = { version = "0.5", features = ["util"] }

@@ -46,7 +46,12 @@ COPY --from=builder /app/target/release/pdp /usr/local/bin/pdp
 # The reference privilege-level namespace of the OPA route ships here, so UC's
 # OPA clients work with `PDP_POLICY_DIRS=/usr/share/pdp/unitycatalog-opa`.
 COPY crates/pdp/policies/unitycatalog-opa /usr/share/pdp/unitycatalog-opa
-EXPOSE 8080
+# The reference request-level namespace of the ext_authz route, for an Envoy
+# gateway: `PDP_POLICY_DIRS=/usr/share/pdp/gateway`.
+COPY crates/pdp/policies/gateway /usr/share/pdp/gateway
+# 8080: the HTTP API. 9191: Envoy ext_authz (gRPC), served only with
+# PDP_EXT_AUTHZ_PORT=9191.
+EXPOSE 8080 9191
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/pdp", "healthcheck"]
