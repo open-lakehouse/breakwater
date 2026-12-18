@@ -1,0 +1,14 @@
+{
+  "input": {
+    "principal": {
+      "id": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+      "email": "admin"
+    },
+    "privilege": "CREATE_EXTERNAL_LOCATION",
+    "resource": {
+      "id": "11111111-2222-4333-8444-555555555555",
+      "type": "METASTORE",
+      "parents": []
+    }
+  }
+}

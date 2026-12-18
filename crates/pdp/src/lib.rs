@@ -20,6 +20,8 @@
 //! mode at start. The entities come from Postgres ([`loader::PgEntityLoader`]):
 //! the principal and its groups and grants from olai-auth's `authz` schema,
 //! users from Neon Auth's `neon_auth."user"` when enabled. Any error is a deny.
+//! A principal of the OPA route that no user source knows is a deny too,
+//! unless [`Config::unresolved_principals`] decides for it as a bare user.
 //!
 //! Run it as `pdp serve` (feature `bin`, or the container image), or embed it:
 //!
@@ -39,7 +41,9 @@ pub mod loader;
 mod opa;
 pub mod policy;
 
-pub use config::{Caller, Config, DEFAULT_ENTITY_TTL, DEFAULT_PORT, DEFAULT_TOKEN_PREFIX};
+pub use config::{
+    Caller, Config, DEFAULT_ENTITY_TTL, DEFAULT_PORT, DEFAULT_TOKEN_PREFIX, UnresolvedPrincipals,
+};
 pub use opa::OpaPrincipal;
 pub use policy::ActionRef;
 

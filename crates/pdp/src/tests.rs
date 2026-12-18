@@ -73,8 +73,8 @@ pub(crate) struct NoUsers;
 
 #[async_trait]
 impl PrincipalResolver for NoUsers {
-    async fn resolve(&self, _: &OpaPrincipal) -> Result<EntityRef, BoxError> {
-        Err("no users".into())
+    async fn resolve(&self, _: &OpaPrincipal) -> Result<Option<EntityRef>, BoxError> {
+        Ok(None)
     }
 }
 
@@ -105,7 +105,7 @@ fn service() -> Service {
         },
     );
     let actions = set.actions().unwrap();
-    embed::service(&set, Fake, NoUsers, callers, actions).unwrap()
+    embed::service(&set, Fake, None, NoUsers, callers, actions).unwrap()
 }
 
 fn request(principal: &str) -> Value {

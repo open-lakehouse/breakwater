@@ -74,7 +74,7 @@ struct FakeResolver;
 
 #[async_trait]
 impl PrincipalResolver for FakeResolver {
-    async fn resolve(&self, principal: &OpaPrincipal) -> Result<EntityRef, BoxError> {
+    async fn resolve(&self, principal: &OpaPrincipal) -> Result<Option<EntityRef>, BoxError> {
         let by_id = principal
             .external_id()
             .and_then(|id| USERS.iter().find(|u| u.0 == id));
@@ -85,10 +85,37 @@ impl PrincipalResolver for FakeResolver {
                     .find(|u| u.2 && u.1.eq_ignore_ascii_case(email))
             })
         };
-        by_id
-            .or_else(by_email)
-            .map(|u| EntityRef::new(USER, u.0))
-            .ok_or_else(|| "no such user".into())
+        Ok(by_id.or_else(by_email).map(|u| EntityRef::new(USER, u.0)))
+    }
+}
+
+/// Resolves nobody: no user source, as in a stack without Neon Auth.
+struct NobodyResolver;
+
+#[async_trait]
+impl PrincipalResolver for NobodyResolver {
+    async fn resolve(&self, _: &OpaPrincipal) -> Result<Option<EntityRef>, BoxError> {
+        Ok(None)
+    }
+}
+
+/// Fails, as an unreachable user source does.
+struct FailingResolver;
+
+#[async_trait]
+impl PrincipalResolver for FailingResolver {
+    async fn resolve(&self, _: &OpaPrincipal) -> Result<Option<EntityRef>, BoxError> {
+        Err("the user source is down".into())
+    }
+}
+
+/// Bare users, as `PgEntityLoader::bare` loads them.
+struct BareUsers;
+
+#[async_trait]
+impl PrincipalAttrs for BareUsers {
+    async fn principal(&self, _: &EntityRef, _: &Subject) -> Result<PrincipalFacts, BoxError> {
+        Ok(crate::loader::bare_user())
     }
 }
 
@@ -132,10 +159,11 @@ async fn grant(store: &MemoryGrantStore, subject: Subject, privilege: &str, on: 
         .unwrap();
 }
 
-/// The grants the fixtures are decided against.
-async fn store() -> MemoryGrantStore {
+/// The grants the fixtures are decided against, alice's held by the user
+/// `alice`.
+async fn store(alice: &str) -> MemoryGrantStore {
     let store = MemoryGrantStore::new();
-    let alice = || Subject::user(ALICE);
+    let alice = || Subject::user(alice);
     // UC Java's catalog `analytics`.
     grant(&store, alice(), "SELECT", object("Catalog", "analytics")).await;
     grant(
@@ -194,8 +222,16 @@ async fn store() -> MemoryGrantStore {
     store
 }
 
-async fn service() -> Service {
-    let set = PolicySet::from_sources(&[
+/// UC Java's built-in admin, which no user source knows, may do anything:
+/// what an operator's always-allow looks like with unresolved principals.
+const UC_ADMIN_POLICY: &str = r#"
+@id("uc-admin")
+permit (principal == Lakehouse::User::"admin", action, resource);
+"#;
+
+/// The reference policies and the test deployment's.
+fn policy_set() -> PolicySet {
+    PolicySet::from_sources(&[
         (
             "builtin:Lakehouse.cedarschema".into(),
             crate::policy::BUILTIN[0].1.into(),
@@ -213,23 +249,52 @@ async fn service() -> Service {
             include_str!("../policies/unitycatalog-opa/unitycatalog-opa.cedar").into(),
         ),
         ("tenant.cedar".into(), TENANT_POLICY.into()),
+        ("uc-admin.cedar".into(), UC_ADMIN_POLICY.into()),
     ])
-    .unwrap();
-    let loader = GrantsEntityLoader::new(
-        store().await,
-        SubjectTypes::new(USER, SERVICE_ACCOUNT, GROUP),
-    )
-    .with_principal_attrs(FakeUsers);
-    // UC Java is the trusted listener's caller and has no secret.
-    let callers = Callers::new(
+    .unwrap()
+}
+
+/// UC Java is the trusted listener's caller and has no secret.
+fn callers() -> Callers {
+    Callers::new(
         &[Caller::new("UCJAVA", NS), Caller::new("UCRS", NS)],
         Some("UCJAVA"),
         "AUTHZ_TOKEN_",
         Vec::new(),
         |key| (key == "AUTHZ_TOKEN_UCRS").then(|| UCRS_TOKEN.into()),
-    );
+    )
+}
+
+async fn service() -> Service {
+    let set = policy_set();
+    let loader = GrantsEntityLoader::new(
+        store(ALICE).await,
+        SubjectTypes::new(USER, SERVICE_ACCOUNT, GROUP),
+    )
+    .with_principal_attrs(FakeUsers);
     let actions = set.actions().unwrap();
-    embed::service(&set, loader, FakeResolver, callers, actions).unwrap()
+    embed::service(&set, loader, None, FakeResolver, callers(), actions).unwrap()
+}
+
+/// The UC Java id of alice in the fixtures, which no user source knows.
+const UC_JAVA_ALICE: &str = "subject-123";
+
+/// A service whose `resolver` finds nobody, with unresolved principals on
+/// (`unresolved`) or off. Alice's grants are keyed to her `external_id`.
+async fn unresolved_service(resolver: impl PrincipalResolver, unresolved: bool) -> Service {
+    let set = policy_set();
+    let types = || SubjectTypes::new(USER, SERVICE_ACCOUNT, GROUP);
+    let loader = GrantsEntityLoader::new(store(UC_JAVA_ALICE).await, types());
+    let bare: Option<Box<dyn olai_auth::EntityLoader>> = if unresolved {
+        let store = store(UC_JAVA_ALICE).await;
+        Some(Box::new(
+            GrantsEntityLoader::new(store, types()).with_principal_attrs(BareUsers),
+        ))
+    } else {
+        None
+    };
+    let actions = set.actions().unwrap();
+    embed::service(&set, loader, bare, resolver, callers(), actions).unwrap()
 }
 
 /// Which of the service's listeners a request goes to.
@@ -328,6 +393,9 @@ fn fixture(name: &str) -> Value {
         "uc-java/select-table-bob" => {
             include_str!("../tests/fixtures/opa/uc-java/select-table-bob.json")
         }
+        "uc-java/admin-create-external-location" => {
+            include_str!("../tests/fixtures/opa/uc-java/admin-create-external-location.json")
+        }
         "unitycatalog-rs/select-table" => {
             include_str!("../tests/fixtures/opa/unitycatalog-rs/select-table.json")
         }
@@ -345,44 +413,114 @@ fn fixture(name: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
+/// UC Java's fixtures, what alice's grants make of each, and why.
+const UC_JAVA_TABLE: &[(&str, bool, &str)] = &[
+    (
+        "uc-java/select-table",
+        true,
+        "SELECT on the catalog covers its tables",
+    ),
+    ("uc-java/modify-table", false, "nothing grants MODIFY"),
+    (
+        "uc-java/owner-table",
+        false,
+        "owning the catalog doesn't own its tables",
+    ),
+    (
+        "uc-java/use-catalog",
+        true,
+        "USE_CATALOG granted on the catalog",
+    ),
+    (
+        "uc-java/use-schema",
+        true,
+        "USE_SCHEMA granted to alice's group",
+    ),
+    (
+        "uc-java/create-catalog",
+        true,
+        "CREATE_CATALOG on the metastore, by its id",
+    ),
+    ("uc-java/read-volume", true, "ALL_PRIVILEGES on the volume"),
+    (
+        "uc-java/create-external-table",
+        false,
+        "nothing granted on the location",
+    ),
+    ("uc-java/select-table-bob", false, "bob holds nothing"),
+    (
+        "uc-java/admin-create-external-location",
+        false,
+        "no user source knows UC's admin",
+    ),
+];
+
 #[tokio::test]
 async fn replays_uc_java_inputs() {
-    for (name, expected, why) in [
-        (
-            "uc-java/select-table",
-            true,
-            "SELECT on the catalog covers its tables",
-        ),
-        ("uc-java/modify-table", false, "nothing grants MODIFY"),
-        (
-            "uc-java/owner-table",
-            false,
-            "owning the catalog doesn't own its tables",
-        ),
-        (
-            "uc-java/use-catalog",
-            true,
-            "USE_CATALOG granted on the catalog",
-        ),
-        (
-            "uc-java/use-schema",
-            true,
-            "USE_SCHEMA granted to alice's group",
-        ),
-        (
-            "uc-java/create-catalog",
-            true,
-            "CREATE_CATALOG on the metastore, by its id",
-        ),
-        ("uc-java/read-volume", true, "ALL_PRIVILEGES on the volume"),
-        (
-            "uc-java/create-external-table",
-            false,
-            "nothing granted on the location",
-        ),
-        ("uc-java/select-table-bob", false, "bob holds nothing"),
-    ] {
+    for &(name, expected, why) in UC_JAVA_TABLE {
         assert_eq!(uc_java(&fixture(name)).await, expected, "{name}: {why}");
+    }
+}
+
+/// What UC Java reads from `service`'s trusted listener for `body`.
+async fn uc_java_on(service: &Service, body: &Value) -> bool {
+    let request = Request::post(UC_JAVA_PATH)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = service
+        .trusted_router()
+        .unwrap()
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    allow(&serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn unresolved_principals_decide_by_policy_when_enabled() {
+    let service = unresolved_service(NobodyResolver, true).await;
+    for &(name, expected, why) in UC_JAVA_TABLE {
+        // Alice is her `external_id`, bob his email, the admin `admin`.
+        let expected = expected || name == "uc-java/admin-create-external-location";
+        assert_eq!(
+            uc_java_on(&service, &fixture(name)).await,
+            expected,
+            "{name}: {why}"
+        );
+    }
+    // The admin may do anything, and only the principal `admin` is it.
+    let mut body = fixture("uc-java/modify-table");
+    body["input"]["principal"] = json!({ "id": "x", "email": "admin" });
+    assert!(uc_java_on(&service, &body).await);
+    body["input"]["principal"] = json!({ "id": "x", "email": "admin@example.com" });
+    assert!(!uc_java_on(&service, &body).await);
+    // The `external_id` is the id, before the email.
+    body["input"]["principal"] = json!({ "id": "x", "email": "admin", "external_id": "nobody" });
+    assert!(!uc_java_on(&service, &body).await);
+    // Neither is still a deny.
+    body["input"]["principal"] = json!({ "id": "x" });
+    assert!(!uc_java_on(&service, &body).await);
+}
+
+#[tokio::test]
+async fn unresolved_principals_are_denied_by_default() {
+    let service = unresolved_service(NobodyResolver, false).await;
+    for &(name, _, _) in UC_JAVA_TABLE {
+        assert!(!uc_java_on(&service, &fixture(name)).await, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_resolver_error_is_a_deny_even_when_enabled() {
+    let service = unresolved_service(FailingResolver, true).await;
+    for name in [
+        "uc-java/select-table",
+        "uc-java/admin-create-external-location",
+    ] {
+        assert!(!uc_java_on(&service, &fixture(name)).await, "{name}");
     }
 }
 
@@ -551,7 +689,7 @@ async fn no_trusted_caller_no_trusted_listener() {
         MemoryGrantStore::new(),
         SubjectTypes::new(USER, SERVICE_ACCOUNT, GROUP),
     );
-    let service = embed::service(&set, loader, FakeResolver, callers, Vec::new()).unwrap();
+    let service = embed::service(&set, loader, None, FakeResolver, callers, Vec::new()).unwrap();
     assert!(service.trusted_router().is_none());
 }
 

@@ -19,6 +19,10 @@ decision of each is in that test's table, together with the grants it sets up.
   - external locations and credentials have no parents;
   - there is no `context`.
 - `select-table-bob.json` is a user without an `external_id`.
+- `admin-create-external-location.json` is UC Java's built-in `admin` user
+  (email `admin`, no `external_id`), which registers storage on the metastore.
+  No user source knows it, so it decides only with
+  `PDP_UNRESOLVED_PRINCIPALS=user`.
 
 ## `unitycatalog-rs/`: `open-lakehouse/unitycatalog-rs` `main`
 
