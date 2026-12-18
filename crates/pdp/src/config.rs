@@ -18,6 +18,36 @@ pub const DEFAULT_ENTITY_TTL: Duration = Duration::from_secs(2);
 /// The port `pdp serve` listens on.
 pub const DEFAULT_PORT: u16 = 8080;
 
+/// What the OPA route (and the ext_authz route) do with a principal the
+/// resolver doesn't find.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnresolvedPrincipals {
+    /// Deny it before any policy runs (the default).
+    #[default]
+    Deny,
+    /// Decide for it as a bare `Lakehouse::User`, its id the principal's
+    /// `external_id`, else its `email`, with the schema's safe defaults (not
+    /// banned, not verified, no role) and its groups and grants from `authz`
+    /// by that id. Nothing proves such a principal exists: enable it only
+    /// where the caller authenticates its users.
+    User,
+}
+
+impl FromStr for UnresolvedPrincipals {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Error> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "deny" => Ok(Self::Deny),
+            "user" => Ok(Self::User),
+            _ => Err(Error::Config(format!(
+                "invalid PDP_UNRESOLVED_PRINCIPALS {value:?}: expected deny or user"
+            ))),
+        }
+    }
+}
+
 /// A service that may ask for decisions: its name, which names its secret
 /// (`<token_prefix><name>`), and the Cedar namespace it may ask about. A caller
 /// asks only about actions of its own namespace (`UnityCatalog::Action::"select"`
@@ -79,6 +109,8 @@ pub struct Config {
     /// Load `Lakehouse::User` principals from Neon Auth's `neon_auth."user"`.
     /// Without it, a user principal is a deny.
     pub neon_auth: bool,
+    /// What the OPA route does with a principal the resolver doesn't find.
+    pub unresolved_principals: UnresolvedPrincipals,
     /// The address `pdp serve` binds.
     pub host: IpAddr,
     /// The port `pdp serve` listens on.
@@ -98,6 +130,7 @@ impl Default for Config {
             token_prefix: DEFAULT_TOKEN_PREFIX.into(),
             entity_ttl: DEFAULT_ENTITY_TTL,
             neon_auth: false,
+            unresolved_principals: UnresolvedPrincipals::Deny,
             host: IpAddr::from([0, 0, 0, 0]),
             port: DEFAULT_PORT,
         }
@@ -119,6 +152,7 @@ impl Config {
     /// | `PDP_TOKEN_PREFIX` | [`token_prefix`](Self::token_prefix) | `AUTHZ_TOKEN_` |
     /// | `AUTHZ_ENTITY_TTL_MS` | [`entity_ttl`](Self::entity_ttl) | `2000` |
     /// | `PDP_NEON_AUTH` | [`neon_auth`](Self::neon_auth) | `false` |
+    /// | `PDP_UNRESOLVED_PRINCIPALS` (`deny`, `user`) | [`unresolved_principals`](Self::unresolved_principals) | `deny` |
     /// | `PDP_HOST` | [`host`](Self::host) | `0.0.0.0` |
     /// | `PDP_PORT` | [`port`](Self::port) | `8080` |
     ///
@@ -170,6 +204,9 @@ impl Config {
         }
         if let Some(value) = get("PDP_NEON_AUTH") {
             config.neon_auth = parse_bool("PDP_NEON_AUTH", &value)?;
+        }
+        if let Some(value) = get("PDP_UNRESOLVED_PRINCIPALS") {
+            config.unresolved_principals = value.parse()?;
         }
         if let Some(host) = get("PDP_HOST") {
             config.host = host
@@ -262,6 +299,7 @@ mod tests {
         assert_eq!(config.token_prefix, "AUTHZ_TOKEN_");
         assert_eq!(config.entity_ttl, Duration::from_secs(2));
         assert!(!config.neon_auth);
+        assert_eq!(config.unresolved_principals, UnresolvedPrincipals::Deny);
         assert_eq!(config.port, 8080);
         assert_eq!(config.trusted_caller, None);
         assert_eq!(config.trusted_host, IpAddr::from([127, 0, 0, 1]));
@@ -284,6 +322,7 @@ mod tests {
             ("PDP_TOKEN_PREFIX", "PDP_TOKEN_"),
             ("AUTHZ_ENTITY_TTL_MS", "0"),
             ("PDP_NEON_AUTH", "yes"),
+            ("PDP_UNRESOLVED_PRINCIPALS", "User"),
             ("PDP_HOST", "127.0.0.1"),
             ("PDP_PORT", "9000"),
         ])
@@ -307,6 +346,7 @@ mod tests {
         assert_eq!(config.token_prefix, "PDP_TOKEN_");
         assert!(config.entity_ttl.is_zero());
         assert!(config.neon_auth);
+        assert_eq!(config.unresolved_principals, UnresolvedPrincipals::User);
         assert_eq!(config.host, IpAddr::from([127, 0, 0, 1]));
         assert_eq!(config.port, 9000);
     }
@@ -325,6 +365,7 @@ mod tests {
             [("PDP_CALLERS", "=UnityCatalog")],
             [("PDP_CALLERS", "A=X,A=Y")],
             [("PDP_NEON_AUTH", "maybe")],
+            [("PDP_UNRESOLVED_PRINCIPALS", "allow")],
             [("AUTHZ_ENTITY_TTL_MS", "-1")],
             [("PDP_PORT", "http")],
             [("PDP_TRUSTED_CALLER", "NOBODY")],

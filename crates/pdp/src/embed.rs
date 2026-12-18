@@ -14,7 +14,7 @@ use crate::http::{AppState, Callers};
 use crate::loader::{PgEntityLoader, PrincipalResolver};
 use crate::opa::ContextShapes;
 use crate::policy::{ActionRef, PolicySet};
-use crate::{Config, Error};
+use crate::{Config, Error, UnresolvedPrincipals};
 
 /// The schema `migrate` applies olai-auth's migrations to.
 pub const AUTHZ_SCHEMA: &str = "authz";
@@ -82,7 +82,17 @@ pub async fn start_with_secrets(
         secret,
     );
     let resolver = loader.resolver();
-    service(&set, loader, resolver, callers, actions)
+    let unresolved: Option<Box<dyn EntityLoader>> = match config.unresolved_principals {
+        UnresolvedPrincipals::User => {
+            tracing::warn!(
+                "PDP_UNRESOLVED_PRINCIPALS=user: principals no user source knows are decided \
+                 as bare users; only callers that authenticate their users should reach the PDP"
+            );
+            Some(Box::new(loader.bare()))
+        }
+        UnresolvedPrincipals::Deny => None,
+    };
+    service(&set, loader, unresolved, resolver, callers, actions)
 }
 
 /// Validate the policies without a database: the actions of the schema, or why
@@ -96,14 +106,21 @@ pub fn check(config: &Config) -> Result<Vec<ActionRef>, Error> {
     Ok(actions)
 }
 
+/// The service over `loader`, and with `unresolved` the loader of principals
+/// the resolver doesn't find.
 pub(crate) fn service(
     set: &PolicySet,
     loader: impl EntityLoader,
+    unresolved: Option<Box<dyn EntityLoader>>,
     resolver: impl PrincipalResolver,
     callers: Callers,
     actions: Vec<ActionRef>,
 ) -> Result<Service, Error> {
     let authorizer = CedarAuthorizer::new(&set.schema, &set.policies, loader)
+        .map_err(|e| Error::Policy(e.to_string()))?;
+    let unresolved = unresolved
+        .map(|loader| CedarAuthorizer::new(&set.schema, &set.policies, Boxed(loader)))
+        .transpose()
         .map_err(|e| Error::Policy(e.to_string()))?;
     let contexts = ContextShapes::from_schema(&set.schema).map_err(Error::Policy)?;
     if callers.is_empty() {
@@ -111,6 +128,7 @@ pub(crate) fn service(
     }
     let state = Arc::new(AppState {
         authorizer,
+        unresolved,
         callers,
         resolver: Box::new(resolver),
         contexts,
@@ -140,6 +158,20 @@ pub async fn migrate(database_url: &str) -> Result<(), Error> {
         .map_err(|e| Error::Database(e.to_string()));
     pool.close().await;
     migrated
+}
+
+/// A boxed loader, as a loader.
+struct Boxed(Box<dyn EntityLoader>);
+
+#[async_trait]
+impl EntityLoader for Boxed {
+    async fn load(&self, request: &AuthorizeRequest) -> Result<Value, BoxError> {
+        self.0.load(request).await
+    }
+
+    async fn load_batch(&self, requests: &[AuthorizeRequest]) -> Vec<Result<Value, BoxError>> {
+        self.0.load_batch(requests).await
+    }
 }
 
 /// The loader of [`check`], which never decides.

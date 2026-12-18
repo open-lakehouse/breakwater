@@ -49,6 +49,7 @@ can also build a `Config` itself. An empty variable counts as unset.
 | `PDP_TOKEN_PREFIX` | `AUTHZ_TOKEN_` | Caller `NAME`'s secret is `<prefix><NAME>` |
 | `AUTHZ_ENTITY_TTL_MS` | `2000` | How long groups and grants are reused (`0`: never) |
 | `PDP_NEON_AUTH` | `false` | Load users from Neon Auth's `neon_auth."user"` |
+| `PDP_UNRESOLVED_PRINCIPALS` | `deny` | `user`: decide for an OPA principal no user source knows as a bare `Lakehouse::User` (see [Unresolved principals](#unresolved-principals)) |
 | `PDP_HOST`, `PDP_PORT` | `0.0.0.0`, `8080` | `pdp serve`'s address |
 | `RUST_LOG` | `olai_pdp=info,olai_auth=info` | Decisions are logged at target `olai_pdp::decision` |
 
@@ -212,10 +213,38 @@ The input's principal becomes a `Lakehouse::User`, by its Neon Auth id
 1. If `external_id` is a `neon_auth."user"` id, that user.
 2. Otherwise, the user with that `email`, case-insensitive, and only if the email
    is verified. Otherwise signing up with someone's address would get their grants.
-3. Otherwise, a deny.
+3. Otherwise, a deny, unless unresolved principals are on (below).
 
 UC's own `principal.id` (its random UUID) isn't used. Groups come from
 `authz.memberships`. The resolution isn't cached.
+
+#### Unresolved principals
+
+Without a user source (no `PDP_NEON_AUTH`, as when the PDP runs beside UC Java
+on a stack's own Postgres), every principal is a deny before any policy runs,
+including UC Java's built-in `admin`. With `PDP_UNRESOLVED_PRINCIPALS=user`, a
+principal the resolver can't find is decided by the policies instead:
+
+- It is a bare `Lakehouse::User` whose id is its `external_id`, else its
+  `email`. UC Java's `admin` (email `admin`, no `external_id`) is
+  `Lakehouse::User::"admin"`, so an operator can write
+  `permit (principal == Lakehouse::User::"admin", action, resource);`.
+- Its attributes are the schema's safe defaults: `banned` and `email_verified`
+  false, `neon_role` empty, and no `Lakehouse::Role` parent.
+- Its groups and grants come from `authz.memberships` and `authz.grants`, keyed
+  by that id (`principal_id = 'admin'`, `subject_id = 'bob@example.com'`).
+- A principal with neither an `external_id` nor an `email` is still a deny, and
+  so is a resolver error (the database is down): only "no such user" falls
+  through. A Neon Auth user that does resolve is decided as before, so a banned
+  user stays banned.
+- The decision log marks these decisions `unresolved=true`.
+
+The trade-off: nothing proves the principal exists. The PDP decides for whatever
+identity the caller asserts, and an email that resolves to no verified user gets
+the grants keyed to that string. Turn it on only where the caller authenticates
+its users and nothing else can call, which UC Java (on the trusted listener) and
+the gateway are. `/v1/authorize` is unaffected: its callers send PDP principal
+ids, not identities to resolve.
 
 ### Grants
 

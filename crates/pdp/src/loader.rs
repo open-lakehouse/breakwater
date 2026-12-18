@@ -12,6 +12,10 @@
 //!     from Neon Auth's `neon_auth."user"` (`neon_role`, `banned`,
 //!     `email_verified`), never from token claims, with its role as a
 //!     `Lakehouse::Role` parent. Without it a user is a deny.
+//!   - with [`UnresolvedPrincipals::User`](crate::UnresolvedPrincipals::User),
+//!     the OPA route decides for a principal the resolver doesn't find over a
+//!     second loader ([`PgEntityLoader::bare`]), whose users are bare: the
+//!     schema's safe defaults, whatever the id.
 //! - Its groups (`authz.memberships`, transitively) as `Lakehouse::Group`
 //!   parents, by name.
 //! - On the resource and every entity the caller sent with it (a securable's
@@ -63,6 +67,7 @@ const MAX_CACHED: usize = 10_000;
 pub struct PgEntityLoader {
     inner: GrantsEntityLoader<CachedFacts<PgGrantStore>, Principals>,
     pool: PgPool,
+    ttl: Duration,
     neon_auth: bool,
 }
 
@@ -78,17 +83,40 @@ impl PgEntityLoader {
             .max_connections(MAX_CONNECTIONS)
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect_lazy_with(options);
+        let users = if neon_auth {
+            UserSource::NeonAuth
+        } else {
+            UserSource::None
+        };
+        Ok(Self::over(pool, ttl, neon_auth, users))
+    }
+
+    fn over(pool: PgPool, ttl: Duration, neon_auth: bool, users: UserSource) -> Self {
         let store = CachedFacts::new(PgGrantStore::new(pool.clone()), ttl);
         let inner = GrantsEntityLoader::new(store, SubjectTypes::new(USER, SERVICE_ACCOUNT, GROUP))
             .with_principal_attrs(Principals {
                 pool: pool.clone(),
-                neon_auth,
+                users,
             });
-        Ok(Self {
+        Self {
             inner,
             pool,
+            ttl,
             neon_auth,
-        })
+        }
+    }
+
+    /// The loader of principals the resolver didn't find, over the same
+    /// database: a `Lakehouse::User` is bare, whatever its id (not banned,
+    /// not verified, `neon_role` empty, no `Lakehouse::Role`), with its groups
+    /// and grants from `authz` by that id. Service accounts load as usual.
+    pub fn bare(&self) -> PgEntityLoader {
+        Self::over(
+            self.pool.clone(),
+            self.ttl,
+            self.neon_auth,
+            UserSource::Bare,
+        )
     }
 
     /// The resolver of OPA principals over the same database.
@@ -106,8 +134,10 @@ impl PgEntityLoader {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait PrincipalResolver: Send + Sync + 'static {
-    /// The principal `principal` is. An error is a deny.
-    async fn resolve(&self, principal: &OpaPrincipal) -> Result<EntityRef, BoxError>;
+    /// The principal `principal` is, or `None` when there is no such
+    /// principal (also when no user source is configured). An error is a deny,
+    /// whatever [`UnresolvedPrincipals`](crate::UnresolvedPrincipals) says.
+    async fn resolve(&self, principal: &OpaPrincipal) -> Result<Option<EntityRef>, BoxError>;
 }
 
 /// Resolves an OPA principal to a Neon Auth `Lakehouse::User`: the user whose
@@ -115,7 +145,8 @@ pub trait PrincipalResolver: Send + Sync + 'static {
 /// (case-insensitive), only if that email is verified, so an account can't
 /// claim someone else's grants by signing up with their address. UC's own
 /// user id is never used. Without [`Config::neon_auth`](crate::Config::neon_auth)
-/// nobody resolves. Never cached.
+/// nobody resolves. A principal with neither an `external_id` nor an `email`
+/// is an error. Never cached.
 pub struct PgPrincipalResolver {
     pool: PgPool,
     neon_auth: bool,
@@ -123,14 +154,14 @@ pub struct PgPrincipalResolver {
 
 #[async_trait]
 impl PrincipalResolver for PgPrincipalResolver {
-    async fn resolve(&self, principal: &OpaPrincipal) -> Result<EntityRef, BoxError> {
-        if !self.neon_auth {
-            return Err("no user source is configured (PDP_NEON_AUTH)".into());
-        }
+    async fn resolve(&self, principal: &OpaPrincipal) -> Result<Option<EntityRef>, BoxError> {
         let external_id = principal.external_id();
         let email = principal.email();
         if external_id.is_none() && email.is_none() {
             return Err("the principal has neither an external_id nor an email".into());
+        }
+        if !self.neon_auth {
+            return Ok(None);
         }
         let row: Option<(String,)> = sqlx::query_as(
             r#"SELECT id::text FROM neon_auth."user"
@@ -144,10 +175,7 @@ impl PrincipalResolver for PgPrincipalResolver {
         .bind(email)
         .fetch_optional(&self.pool)
         .await?;
-        let (id,) = row.ok_or_else(|| {
-            format!("no Neon Auth user with id {external_id:?} or verified email {email:?}")
-        })?;
-        Ok(EntityRef::new(USER, id))
+        Ok(row.map(|(id,)| EntityRef::new(USER, id)))
     }
 }
 
@@ -171,11 +199,34 @@ impl EntityLoader for PgEntityLoader {
     }
 }
 
+/// Where a `Lakehouse::User`'s attributes come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserSource {
+    /// Nowhere: a user is a deny.
+    None,
+    /// Neon Auth's `neon_auth."user"`.
+    NeonAuth,
+    /// The schema's safe defaults, for a principal the resolver didn't find.
+    Bare,
+}
+
 /// The facts about a principal: a service account's name and whether it is
-/// disabled, or (with `neon_auth`) a Neon Auth user's role and ban.
+/// disabled, or a user's role and ban: from Neon Auth, or bare.
 pub struct Principals {
     pool: PgPool,
-    neon_auth: bool,
+    users: UserSource,
+}
+
+/// A bare user's attributes: not banned, not verified, no role.
+pub(crate) fn bare_user() -> PrincipalFacts {
+    PrincipalFacts {
+        attrs: attrs(json!({ "neon_role": "", "banned": false, "email_verified": false })),
+        ..PrincipalFacts::default()
+    }
+}
+
+fn parse_id(principal: &EntityRef, subject: &Subject) -> Result<Uuid, BoxError> {
+    Uuid::parse_str(&subject.id).map_err(|_| format!("{principal} is not a known principal").into())
 }
 
 #[async_trait]
@@ -185,13 +236,13 @@ impl PrincipalAttrs for Principals {
         principal: &EntityRef,
         subject: &Subject,
     ) -> Result<PrincipalFacts, BoxError> {
-        let id = Uuid::parse_str(&subject.id)
-            .map_err(|_| format!("{principal} is not a known principal"))?;
         match subject.kind {
-            SubjectKind::User if !self.neon_auth => {
+            SubjectKind::User if self.users == UserSource::None => {
                 Err(format!("{principal}: no user source is configured").into())
             }
+            SubjectKind::User if self.users == UserSource::Bare => Ok(bare_user()),
             SubjectKind::User => {
+                let id = parse_id(principal, subject)?;
                 let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
                     r#"SELECT role,
                               coalesce(banned, false) AND ("banExpires" IS NULL OR "banExpires" > now()),
@@ -216,6 +267,7 @@ impl PrincipalAttrs for Principals {
                 })
             }
             SubjectKind::ServiceAccount => {
+                let id = parse_id(principal, subject)?;
                 let row: Option<(String, bool)> = sqlx::query_as(
                     "SELECT name, disabled_at IS NOT NULL FROM authz.service_accounts WHERE id = $1",
                 )

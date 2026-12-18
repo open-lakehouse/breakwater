@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{Request, header};
 use http_body_util::BodyExt;
 use olai_pdp::embed::{self, Service};
-use olai_pdp::{Caller, Config};
+use olai_pdp::{Caller, Config, UnresolvedPrincipals};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -299,5 +299,114 @@ async fn the_opa_route_over_the_database() {
         "an external_id needs no verified email"
     );
     assert!(!allow("member@example.com", None).await, "no grant");
+    pool.close().await;
+}
+
+/// UC Java in a stack without Neon Auth (`PDP_NEON_AUTH` off), with
+/// `PDP_UNRESOLVED_PRINCIPALS=user`: its recorded inputs decide by policy, the
+/// principals bare users keyed by their `external_id` or email, with groups
+/// and grants from `authz` by that id; UC's built-in `admin` by an operator's
+/// always-allow.
+#[tokio::test]
+async fn unresolved_principals_over_the_database() {
+    let Some((url, pool)) = fresh_db().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO authz.groups (id, name) VALUES
+            ('cccccccc-0000-0000-0000-000000000002', 'readers');
+        INSERT INTO authz.memberships (group_id, principal_type, principal_id) VALUES
+            ('cccccccc-0000-0000-0000-000000000002', 'user', 'bob@example.com');
+        INSERT INTO authz.grants (subject_type, subject_id, privilege, object_type, object_id) VALUES
+            ('user', 'subject-123', 'USE_CATALOG', 'UnityCatalogOpa::Catalog', 'analytics'),
+            ('group', 'cccccccc-0000-0000-0000-000000000002', 'SELECT', 'UnityCatalogOpa::Catalog', 'analytics');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Only the operator's always-allow, next to the reference policies.
+    let dir = PolicyDir(std::env::temp_dir().join(format!("olai-pdp-{}", Uuid::new_v4().simple())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join("admin.cedar"),
+        r#"@id("uc-admin") permit (principal == Lakehouse::User::"admin", action, resource);"#,
+    )
+    .unwrap();
+    let mut config = Config {
+        database_url: Some(url.clone()),
+        policy_dirs: vec![
+            concat!(env!("CARGO_MANIFEST_DIR"), "/policies/unitycatalog-opa").into(),
+            dir.0.clone(),
+        ],
+        callers: vec![Caller::new("UCJAVA", "UnityCatalogOpa")],
+        trusted_caller: Some("UCJAVA".into()),
+        entity_ttl: Duration::ZERO,
+        neon_auth: false,
+        unresolved_principals: UnresolvedPrincipals::User,
+        ..Config::default()
+    };
+    let service = embed::start_with_secrets(&config, Vec::new(), |_| None)
+        .await
+        .unwrap();
+    let allow = |service: Service, body: Value| async move {
+        let request = Request::post("/v1/data/uc/authz")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = service
+            .trusted_router()
+            .unwrap()
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        answer["result"]["allow"].as_bool().unwrap()
+    };
+    let fixture = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    for (body, expected, why) in [
+        (
+            fixture(include_str!("fixtures/opa/uc-java/use-catalog.json")),
+            true,
+            "USE_CATALOG granted to alice's external_id",
+        ),
+        (
+            fixture(include_str!("fixtures/opa/uc-java/select-table.json")),
+            false,
+            "alice holds no SELECT",
+        ),
+        (
+            fixture(include_str!("fixtures/opa/uc-java/select-table-bob.json")),
+            true,
+            "bob's email is in a group holding SELECT",
+        ),
+        (
+            fixture(include_str!("fixtures/opa/uc-java/modify-table.json")),
+            false,
+            "nothing grants MODIFY",
+        ),
+        (
+            fixture(include_str!(
+                "fixtures/opa/uc-java/admin-create-external-location.json"
+            )),
+            true,
+            "UC's admin, by the always-allow",
+        ),
+    ] {
+        assert_eq!(allow(service.clone(), body).await, expected, "{why}");
+    }
+
+    // Off (the default), the same inputs are denied before any policy runs.
+    config.unresolved_principals = UnresolvedPrincipals::Deny;
+    let strict = embed::start_with_secrets(&config, Vec::new(), |_| None)
+        .await
+        .unwrap();
+    let admin = fixture(include_str!(
+        "fixtures/opa/uc-java/admin-create-external-location.json"
+    ));
+    assert!(!allow(strict, admin).await);
     pool.close().await;
 }

@@ -28,18 +28,18 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::config;
-use crate::loader::{LOAD_TIMEOUT, PrincipalResolver};
-use crate::opa::{self, ContextShapes, OpaRequest};
+use crate::loader::{LOAD_TIMEOUT, PrincipalResolver, USER};
+use crate::opa::{self, ContextShapes, OpaPrincipal, OpaRequest};
 
 /// The most requests one batch may carry.
 const MAX_BATCH: usize = 1000;
 
 /// A service that may call: its name, its namespace and that namespace's
 /// action type, and the SHA-256 of its secret, if it has one.
-struct Caller {
-    service: String,
-    namespace: String,
-    action_type: String,
+pub(crate) struct Caller {
+    pub(crate) service: String,
+    pub(crate) namespace: String,
+    pub(crate) action_type: String,
     digest: Option<[u8; 32]>,
     /// The caller of the trusted router.
     trusted: bool,
@@ -108,7 +108,7 @@ impl Callers {
 
     /// The caller whose secret is the request's bearer token. Every configured
     /// secret is compared, in constant time.
-    fn identify(&self, headers: &HeaderMap) -> Option<&Caller> {
+    pub(crate) fn identify(&self, headers: &HeaderMap) -> Option<&Caller> {
         let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
         let (scheme, token) = value.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("bearer") {
@@ -129,6 +129,9 @@ impl Callers {
 
 pub(crate) struct AppState {
     pub(crate) authorizer: CedarAuthorizer,
+    /// The authorizer of principals the resolver doesn't find, over bare
+    /// users, with [`UnresolvedPrincipals::User`](crate::UnresolvedPrincipals::User).
+    pub(crate) unresolved: Option<CedarAuthorizer>,
     pub(crate) callers: Callers,
     /// Who an OPA input's principal is.
     pub(crate) resolver: Box<dyn PrincipalResolver>,
@@ -289,6 +292,55 @@ async fn opa_trusted(
     Ok(opa_decide(&state, caller, &package, request).await)
 }
 
+/// The principal an asserted identity is, and the authorizer that decides for
+/// it.
+pub(crate) struct Resolved<'a> {
+    pub(crate) principal: EntityRef,
+    pub(crate) authorizer: &'a CedarAuthorizer,
+    /// Whether the resolver didn't find it: a bare user.
+    pub(crate) unresolved: bool,
+}
+
+/// Who `principal` is: the resolver's principal, else, with unresolved
+/// principals on, a bare `Lakehouse::User` by its `external_id`, else its
+/// `email`. A resolver error, or running past [`LOAD_TIMEOUT`], is an error
+/// either way.
+pub(crate) async fn resolve_principal<'a>(
+    state: &'a AppState,
+    principal: &OpaPrincipal,
+) -> Result<Resolved<'a>, String> {
+    let resolved = match tokio::time::timeout(LOAD_TIMEOUT, state.resolver.resolve(principal)).await
+    {
+        Ok(resolved) => resolved.map_err(|e| format!("resolving the principal: {e}"))?,
+        Err(_) => {
+            return Err(format!(
+                "resolving the principal timed out after {LOAD_TIMEOUT:?}"
+            ));
+        }
+    };
+    if let Some(principal) = resolved {
+        return Ok(Resolved {
+            principal,
+            authorizer: &state.authorizer,
+            unresolved: false,
+        });
+    }
+    let id = principal.external_id().or(principal.email());
+    match (&state.unresolved, id) {
+        (Some(authorizer), Some(id)) => Ok(Resolved {
+            principal: EntityRef::new(USER, id),
+            authorizer,
+            unresolved: true,
+        }),
+        _ => Err(format!(
+            "resolving the principal: no user with id {:?} or verified email {:?} \
+             (PDP_NEON_AUTH, PDP_UNRESOLVED_PRINCIPALS)",
+            principal.external_id(),
+            principal.email()
+        )),
+    }
+}
+
 /// Decide an OPA input in the caller's namespace and answer
 /// `{"result": {"allow": …}}`, the only shape UC's clients accept. A principal
 /// that doesn't resolve, or an input that doesn't map, is a deny.
@@ -299,13 +351,7 @@ async fn opa_decide(
     request: OpaRequest,
 ) -> axum::Json<serde_json::Value> {
     let input = request.input;
-    let resolved =
-        match tokio::time::timeout(LOAD_TIMEOUT, state.resolver.resolve(&input.principal)).await {
-            Ok(resolved) => resolved.map_err(|e| format!("resolving the principal: {e}")),
-            Err(_) => Err(format!(
-                "resolving the principal timed out after {LOAD_TIMEOUT:?}"
-            )),
-        };
+    let resolved = resolve_principal(state, &input.principal).await;
     let action =
         olai_auth::wire::EntityRef::new(caller.action_type.clone(), input.privilege.clone());
     let mut context = input.context.clone().unwrap_or_default();
@@ -315,29 +361,53 @@ async fn opa_decide(
         context.insert(opa::PRINCIPAL_EMAIL.into(), email.into());
     }
     let context = state.contexts.project(&action, &context);
-    let mapped = resolved
-        .and_then(|principal| opa::to_authorize(&caller.namespace, &input, principal, context));
+    let mapped = resolved.and_then(|resolved| {
+        let request = opa::to_authorize(
+            &caller.namespace,
+            &input,
+            resolved.principal.clone(),
+            context,
+        )?;
+        Ok((resolved, request))
+    });
     let allow = match mapped {
-        Ok(request) => {
-            let response = state.authorizer.authorize(&request).await;
-            log(caller, &request, &response, Some(package));
+        Ok((resolved, request)) => {
+            let response = resolved.authorizer.authorize(&request).await;
+            log_decision(
+                caller,
+                &request,
+                &response,
+                Some(package),
+                resolved.unresolved,
+            );
             response.is_allowed()
         }
         Err(error) => {
-            tracing::info!(
-                target: "olai_pdp::decision",
-                caller = %caller.service,
-                package,
-                principal = ?input.principal,
-                action = %Uid(&action),
-                decision = "deny",
-                errors = ?[&error],
-                "decision"
-            );
+            log_refusal(caller, Some(package), &input.principal, &action, &error);
             false
         }
     };
     axum::Json(json!({ "result": { "allow": allow } }))
+}
+
+/// The decision log of a request denied before it was decided.
+pub(crate) fn log_refusal(
+    caller: &Caller,
+    package: Option<&str>,
+    principal: &OpaPrincipal,
+    action: &EntityRef,
+    error: &str,
+) {
+    tracing::info!(
+        target: "olai_pdp::decision",
+        caller = %caller.service,
+        package,
+        principal = ?principal,
+        action = %Uid(action),
+        decision = "deny",
+        errors = ?[error],
+        "decision"
+    );
 }
 
 /// The decision log: one line per decision.
@@ -347,10 +417,22 @@ fn log(
     response: &AuthorizeResponse,
     package: Option<&str>,
 ) {
+    log_decision(caller, request, response, package, false);
+}
+
+/// [`log`], marking a bare principal's decision as `unresolved`.
+pub(crate) fn log_decision(
+    caller: &Caller,
+    request: &AuthorizeRequest,
+    response: &AuthorizeResponse,
+    package: Option<&str>,
+    unresolved: bool,
+) {
     tracing::info!(
         target: "olai_pdp::decision",
         caller = %caller.service,
         package,
+        unresolved,
         principal = %Uid(&request.principal),
         action = %Uid(&request.action),
         resource = %Uid(&request.resource),
